@@ -1,0 +1,43 @@
+[package]
+name = "client"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+agent.workspace = true
+anyhow.workspace = true
+capture.workspace = true
+decode.workspace = true
+encode.workspace = true
+mdns-sd = "0.22"
+rfd = "0.14"
+postcard.workspace = true
+proto.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json = "1"
+dirs.workspace = true
+tao.workspace = true
+wry.workspace = true
+wgpu.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+transport.workspace = true
+
+[[bin]]
+name = "rig"
+path = "src/bin/rig.rs"
+
+[[bin]]
+name = "launcher"
+path = "src/bin/launcher.rs"
+
+[[bin]]
+name = "mdns-test"
+path = "src/bin/mdns-test.rs"
+
+[[bin]]
+name = "control-test"
+path = "src/bin/control-test.rs"
