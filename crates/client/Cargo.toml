@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+windows = { version = "0.58", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+ring = "0.17"
+tempfile = "3"
+iroh = { version = "1.5", default-features = false, features = ["tls-ring"] }
+rand = "0.8"
 agent.workspace = true
 anyhow.workspace = true
 capture.workspace = true

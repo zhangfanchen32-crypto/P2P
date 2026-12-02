@@ -47,6 +47,19 @@ body { display: flex; flex-direction: column; }
 .tb-brand { display: flex; align-items: center; gap: 10px; font-size: 15px; font-weight: 600; }
 .logo { width: 26px; height: 26px; }
 .tb-actions { margin-left: auto; display: flex; gap: 4px; }
+.client-lock-button { margin-right: 8px; }
+.client-lock-button[hidden] { display: none; }
+.client-lock-screen { flex: 1; display: grid; place-items: center; padding: 20px; }
+.client-lock-screen[hidden] { display: none; }
+.client-lock-card { width: min(100%, 420px); }
+.client-lock-card h1 { font-size: 22px; margin-bottom: 8px; }
+.lock-form { display: grid; gap: 10px; max-width: 360px; }
+.lock-form input { display: block; margin-top: 4px; width: 100%; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 6px; }
+#relay-urls { width: 100%; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 6px; font: inherit; resize: vertical; }
+#relay-help { margin: 0; }
+.lock-form button { justify-self: start; }
+#unlock-client-error { color: #a12821; }
+#unlock-client-error:empty { display: none; }
 .tb-btn {
   width: 36px; height: 36px;
   border: none; background: transparent; border-radius: 8px;
@@ -84,6 +97,7 @@ body { display: flex; flex-direction: column; }
   border-left: 3px solid transparent;
 }
 .nav-item svg { width: 20px; height: 20px; flex: none; }
+button.nav-item { background: transparent; border-width: 0 0 0 3px; font: inherit; }
 .nav-item:hover { background: var(--subtle-bg); }
 .nav-item.active {
   background: var(--subtle-bg);
@@ -193,6 +207,8 @@ body { display: flex; flex-direction: column; }
 .btn-outline:active { background: var(--blue-tint-2); }
 
 /* 连接表单 */
+#wan-details input { display: block; box-sizing: border-box; width: 100%; margin: 6px 0; padding: 8px; }
+#wan-details p { margin: 10px 0; }
 .connect-row { display: flex; align-items: flex-end; gap: 16px; }
 .field { display: flex; flex-direction: column; gap: 6px; flex: 1; }
 .field input {

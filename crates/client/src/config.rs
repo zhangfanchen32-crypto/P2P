@@ -16,6 +16,14 @@ pub struct Config {
     pub allow_assist: bool,
     /// 画质档位
     pub preset: QualityPreset,
+    #[serde(default)]
+    pub start_fullscreen: bool,
+    #[serde(default)]
+    pub clipboard_sync: bool,
+    #[serde(default)]
+    pub client_lock: crate::client_lock::ClientLock,
+    #[serde(default)]
+    pub relay_urls: Vec<iroh::RelayUrl>,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -38,6 +46,10 @@ pub fn load_config() -> Result<Config> {
         device_id: gen_device_id(),
         assist_password: gen_password(),
         allow_assist: true,
+        start_fullscreen: false,
+        clipboard_sync: false,
+        client_lock: Default::default(),
+        relay_urls: Vec::new(),
         preset: QualityPreset::default(),
     };
     save_config(&cfg)?;
@@ -45,9 +57,14 @@ pub fn load_config() -> Result<Config> {
 }
 
 pub fn save_config(cfg: &Config) -> Result<()> {
+    use std::io::Write;
     let path = config_path();
-    std::fs::create_dir_all(path.parent().unwrap())?;
-    std::fs::write(&path, serde_json::to_string_pretty(cfg)?)?;
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let mut staging = tempfile::NamedTempFile::new_in(dir)?;
+    staging.write_all(&serde_json::to_vec_pretty(cfg)?)?;
+    staging.as_file().sync_all()?;
+    staging.persist(path)?;
     Ok(())
 }
 

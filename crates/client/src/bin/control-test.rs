@@ -57,12 +57,12 @@ fn main() -> anyhow::Result<()> {
             _ => anyhow::bail!("认证流程错误"),
         }
         // 视频配置
-        let (w, h) = match transport::recv_ctrl::<ControlMsg>(&mut ctrl_rx).await? {
+        let (w, h, fps) = match transport::recv_ctrl::<ControlMsg>(&mut ctrl_rx).await? {
             ControlMsg::VideoConfig {
                 width, height, fps, ..
             } => {
                 println!("[3] 视频配置 {width}x{height}@{fps} ✓");
-                (width, height)
+                (width, height, fps)
             }
             _ => anyhow::bail!("未收到视频配置"),
         };
@@ -80,7 +80,7 @@ fn main() -> anyhow::Result<()> {
             _ => {}
         }
         // 解码统计 15 秒
-        let mut decoder = decode::MfDecoder::new(w, h)?;
+        let mut decoder = decode::MfDecoder::with_fps(w, h, fps)?;
         let mut video = conn.accept_uni().await?;
         println!("[4] 视频流已接受，统计 15 秒…");
         let mut frames = 0u64;

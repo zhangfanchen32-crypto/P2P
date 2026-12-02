@@ -11,6 +11,9 @@ use client::session::Session;
 use client::{load_config, save_config, Config};
 use serde_json::json;
 
+#[path = "launcher/session_center.rs"]
+mod session_center;
+use session_center::{Action as CenterAction, SessionCenter};
 /// 简易 URL 百分号解码（query 值用）
 fn url_decode(s: &str) -> String {
     let b = s.as_bytes();
@@ -18,9 +21,11 @@ fn url_decode(s: &str) -> String {
     let mut i = 0;
     while i < b.len() {
         match b[i] {
-            b'%' if i + 2 < b.len() + 1 && i + 2 <= b.len() => {
-                let hex = &s[i + 1..i + 3];
-                if let Ok(v) = u8::from_str_radix(hex, 16) {
+            b'%' => {
+                let value = b.get(i + 1..i + 3)
+                    .filter(|hex| hex.iter().all(u8::is_ascii_hexdigit))
+                    .and_then(|hex| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok());
+                if let Some(v) = value {
                     out.push(v);
                     i += 3;
                 } else {
@@ -40,6 +45,14 @@ fn url_decode(s: &str) -> String {
     }
     String::from_utf8_lossy(&out).to_string()
 }
+
+#[test]
+fn query_decoding_preserves_incomplete_escapes_and_unicode() {
+    assert_eq!(url_decode("100%"), "100%");
+    assert_eq!(url_decode("%A"), "%A");
+    assert_eq!(url_decode("%中文"), "%中文");
+    assert_eq!(url_decode("%E4%B8%AD+%2B"), "中 +");
+}
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -58,6 +71,7 @@ enum LaEvent {
         local_preview: bool,
     },
     SessionTick,
+    SessionAction(CenterAction),
 }
 
 fn main() -> Result<()> {
@@ -67,6 +81,7 @@ fn main() -> Result<()> {
     // rustls 同时启用 ring/aws-lc-rs（特性合并）时必须手动指定
     let _ = rustls::crypto::ring::default_provider().install_default();
     let config = Arc::new(Mutex::new(load_config()?));
+    let wan = client::wan::WanHost::default();
 
     let el: tao::event_loop::EventLoop<LaEvent> =
         EventLoopBuilder::<LaEvent>::with_user_event().build();
@@ -93,10 +108,13 @@ fn main() -> Result<()> {
         });
     }
     let session_window_id = session.lock().unwrap().window_id();
+    let mut center = SessionCenter::new(session.lock().unwrap().window(), proxy.clone())?;
+    let mut center_refresh = Instant::now();
 
     // 被控端常驻服务：QUIC 监听 + 广播发现应答（本机作为可被远程的设备）
     {
         let svc_cfg = config.clone();
+        let wan_service = wan.clone();
         let svc_stop = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -105,9 +123,14 @@ fn main() -> Result<()> {
                 .build();
             match rt {
                 Ok(rt) => {
-                    if let Err(e) = rt.block_on(client::session::agent_service(svc_cfg, svc_stop)) {
-                        tracing::error!("[agent-service] 退出: {e:#}");
-                    }
+                    rt.block_on(async {
+                        let lan = async {
+                            if let Err(e) = client::session::agent_service(svc_cfg.clone(), svc_stop).await {
+                                tracing::error!("[agent-service] 退出: {e:#}");
+                            }
+                        };
+                        tokio::join!(lan, wan_service.run(svc_cfg.clone()));
+                    });
                 }
                 Err(e) => tracing::error!("[agent-service] runtime: {e}"),
             }
@@ -143,6 +166,7 @@ fn main() -> Result<()> {
         .with_url("p2p://local/index.html")
         .with_custom_protocol("p2p".into(), move |_wid, req| {
             serve_ui(
+                &wan,
                 &api_cfg,
                 &api_session,
                 &api_devices,
@@ -158,13 +182,14 @@ fn main() -> Result<()> {
     el.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(16));
 
-        if exit_flag.load(Ordering::Relaxed) {
+        if exit_flag.swap(false, Ordering::Relaxed) && !config.lock().unwrap().client_lock.is_locked() {
             *control_flow = ControlFlow::Exit;
         }
 
         match event {
             Event::UserEvent(LaEvent::Connect { addr, target, password, local_preview }) => {
-                let result = session.lock().unwrap().start_remote(addr, target, password, local_preview);
+                if config.lock().unwrap().client_lock.is_locked() { return; }
+                let result = session.lock().unwrap().start_remote(addr, target, password, local_preview, config.clone());
                 match result {
                     Ok(()) if local_preview => eprintln!("[session] 本机预览窗口已显示（仅查看）"),
                     Ok(()) => eprintln!("[session] 会话窗口已显示"),
@@ -176,24 +201,56 @@ fn main() -> Result<()> {
                 }
             }
             Event::UserEvent(LaEvent::SessionTick) => {
-                session.lock().unwrap().tick();
+                session.lock().unwrap().tick(false);
+            }
+            Event::UserEvent(LaEvent::SessionAction(action)) => {
+                let mut current = session.lock().unwrap();
+                if !current.is_running() { return; }
+                match action {
+                    CenterAction::Fullscreen => current.toggle_fullscreen(),
+                    CenterAction::SendFile => {
+                        if current.can_send_files() && !config.lock().unwrap().client_lock.is_locked() {
+                            if let Some(sender) = current.file_sender() { choose_file(sender); }
+                        }
+                    }
+                    CenterAction::Disconnect => {
+                        current.stop();
+                        let _ = webview.evaluate_script("window.dispatchEvent(new CustomEvent('session-closed'))");
+                    }
+                }
+                center_refresh = Instant::now();
             }
             Event::RedrawRequested(id) if id == session_window_id => {
                 let mut s = session.lock().unwrap();
-                s.tick();
+                s.tick(true);
             }
             Event::MainEventsCleared => {
                 let mut s = session.lock().unwrap();
-                if let Some(message) = s.take_remote_error() {
+                s.flush_input();
+                if let Some(message) = s.poll_remote(&devices) {
                     *session_error.lock().unwrap() = Some(message);
                 } else {
                     s.update_stats();
+                }
+                if s.is_running() && Instant::now() >= center_refresh {
+                    center_refresh = Instant::now() + Duration::from_millis(500);
+                    let allowed = s.can_send_files() && !config.lock().unwrap().client_lock.is_locked();
+                    let fullscreen = s.window().fullscreen().is_some();
+                    let details = s.connection_details();
+                    drop(s);
+                    if let Err(error) = center.update(fullscreen, allowed, details) {
+                        tracing::warn!("刷新会话控制中心失败: {error:#}");
+                    }
                 }
             }
             Event::WindowEvent { window_id, event, .. } => {
                 if window_id == window.id() {
                     if let WindowEvent::CloseRequested = event {
-                        *control_flow = ControlFlow::Exit;
+                        if config.lock().unwrap().client_lock.is_locked() {
+                            let _ = webview.evaluate_script("window.dispatchEvent(new Event('client-locked'))");
+                        } else {
+                            *control_flow = ControlFlow::Exit;
+                        }
                     }
                 } else if window_id == session_window_id {
                     let mut s = session.lock().unwrap();
@@ -204,7 +261,20 @@ fn main() -> Result<()> {
                                 "window.dispatchEvent(new CustomEvent('session-closed'))",
                             );
                         }
-                        _ => s.handle_window_event(&event),
+                        _ => {
+                            if s.handle_window_event(&event) {
+                                let fullscreen = s.window().fullscreen().is_some();
+                                let file_enabled = s.can_send_files() && !config.lock().unwrap().client_lock.is_locked();
+                                let details = s.connection_details();
+                                drop(s);
+                                if let Err(error) = center.update(fullscreen, file_enabled, details) {
+                                    tracing::warn!("刷新会话控制中心失败: {error:#}");
+                                }
+                                if let Some(action) = center.open() {
+                                    let _ = proxy.send_event(LaEvent::SessionAction(action));
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -213,7 +283,21 @@ fn main() -> Result<()> {
     })
 }
 
+fn choose_file(sender: tokio::sync::mpsc::Sender<client::session::FileCmd>) {
+    std::thread::spawn(move || {
+        let Some(path) = rfd::FileDialog::new().set_title("选择要发送到远程的文件").pick_file() else { return };
+        let remote_name = path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default();
+        if sender.try_send(client::session::FileCmd::Push {
+            local_path: path.to_string_lossy().into_owned(),
+            remote_name,
+        }).is_err() {
+            eprintln!("[file] 会话命令通道未就绪");
+        }
+    });
+}
+
 fn serve_ui(
+    wan: &client::wan::WanHost,
     config: &Arc<Mutex<Config>>,
     session: &Arc<Mutex<Session>>,
     devices: &client::session::DeviceMap,
@@ -245,7 +329,11 @@ fn serve_ui(
         if cmd != "file_events" {
             eprintln!("[serve] /api?cmd={cmd}");
         }
-        let resp = api_handle(config, session, devices, exit_flag, proxy, session_error, &cmd, &get);
+        let resp = if matches!(cmd.as_str(), "set_lock_password" | "unlock_client") {
+            handle_lock_password(config, &cmd, request)
+        } else {
+            api_handle(wan, config, session, devices, exit_flag, proxy, session_error, &cmd, &get)
+        };
         if matches!(cmd.as_str(), "connect" | "connect_manual") {
             if let Some(message) = resp["message"].as_str() {
                 eprintln!("[serve] {cmd} 拒绝: {message}");
@@ -256,7 +344,7 @@ fn serve_ui(
         let body = serde_json::to_string(&resp).unwrap_or_else(|_| "{}".into());
         return wry::http::Response::builder()
             .header("Content-Type", "application/json; charset=utf-8")
-            .header("Access-Control-Allow-Origin", "*")
+            .header("Cache-Control", "no-store")
             .body(std::borrow::Cow::Owned(body.into_bytes()))
             .unwrap();
     }
@@ -285,8 +373,40 @@ fn serve_ui(
         .unwrap()
 }
 
+fn handle_lock_password(
+    config: &Mutex<Config>, cmd: &str, request: &wry::http::Request<Vec<u8>>,
+) -> serde_json::Value {
+    let is_json = request.headers().get("Content-Type")
+        .is_some_and(|value| value == "application/json");
+    if request.method() != wry::http::Method::POST || !is_json || request.body().len() > 4096 {
+        return json!({"ok":false, "message":"无效的安全密码请求"});
+    }
+    let result = (|| -> Result<()> {
+        let values: serde_json::Value = serde_json::from_slice(request.body())?;
+        let password = |key: &str| values[key].as_str().unwrap_or("");
+        let mut cfg = config.lock().unwrap();
+        if cmd == "unlock_client" {
+            cfg.client_lock.unlock(password("password"))?;
+        } else {
+            // Keep the failed-attempt cooldown even if verification fails.
+            let previous = cfg.client_lock.clone();
+            cfg.client_lock.change_password(password("current"), password("password"), password("confirmation"))?;
+            if let Err(error) = save_config(&cfg) {
+                cfg.client_lock = previous;
+                return Err(error);
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => json!({"ok":true}),
+        Err(error) => json!({"ok":false,"message":error.to_string()}),
+    }
+}
+
 /// /api 命令处理（与 UI 直接同步应答；file_evt 事件也经此拉取）
 fn api_handle(
+    wan: &client::wan::WanHost,
     config: &Arc<Mutex<Config>>,
     session: &Arc<Mutex<Session>>,
     devices: &client::session::DeviceMap,
@@ -297,11 +417,71 @@ fn api_handle(
     get: &dyn Fn(&str) -> Option<String>,
 ) -> serde_json::Value {
     let arg = |k: &str| get(k);
+    if config.lock().unwrap().client_lock.is_locked() {
+        return json!({"ok":false, "locked":true, "message":"请先解锁客户端"});
+    }
 
     match cmd {
+        "lock_client" => {
+            let mut cfg = config.lock().unwrap();
+            match cfg.client_lock.lock() {
+                Ok(()) => json!({"ok":true, "locked":true}),
+                Err(error) => json!({"ok":false, "message":error.to_string()}),
+            }
+        }
+        "set_auto_client_lock" => {
+            let mut cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() { return json!({"ok":false, "locked":true, "message":"请先解锁客户端"}); }
+            let mut updated = cfg.clone();
+            let enabled = arg("value").as_deref() == Some("true");
+            let result = updated.client_lock.set_auto_lock(enabled).and_then(|()| save_config(&updated));
+            if let Err(error) = result {
+                return json!({"ok":false, "message":error.to_string()});
+            }
+            *cfg = updated;
+            json!({"ok":true})
+        }
+        "set_wan" => {
+            let enabled = arg("value").as_deref() == Some("true");
+            let cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() { return json!({"ok":false, "locked":true, "message":"请先解锁客户端"}); }
+            if enabled && !cfg.allow_assist {
+                return json!({"ok":false, "message":"请先开启允许远程协助"});
+            }
+            wan.set_enabled(enabled);
+            json!({"ok":true, "wan":wan.status()})
+        }
+        "set_relay_urls" => {
+            let mut cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() {
+                return json!({"ok":false, "locked":true, "message":"请先解锁客户端"});
+            }
+            let Some(value) = arg("value") else {
+                return json!({"ok":false, "message":"缺少中继地址"});
+            };
+            let relay_urls = match client::wan::parse_relay_urls(&value) {
+                Ok(relays) => relays,
+                Err(error) => return json!({"ok":false, "message":error.to_string()}),
+            };
+            if relay_urls != cfg.relay_urls {
+                if wan.is_enabled() {
+                    return json!({"ok":false, "message":"请先关闭跨网邀请，再更改中继地址"});
+                }
+                let mut updated = cfg.clone();
+                updated.relay_urls = relay_urls;
+                if let Err(error) = save_config(&updated) {
+                    return json!({"ok":false, "message":format!("保存失败: {error}")});
+                }
+                *cfg = updated;
+            }
+            json!({"ok": true, "relay_urls": cfg.relay_urls})
+        }
         "init" => {
             let hostname = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "本机".into());
             let cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() {
+                return json!({"ok":false, "locked":true});
+            }
             let mut device_list = vec![json!({
                 "id": cfg.device_id,
                 "name": hostname,
@@ -319,7 +499,16 @@ fn api_handle(
                 "ok": true,
                 "self_device": {"id": cfg.device_id, "name": hostname, "os": "Windows"},
                 "devices": device_list,
-                "config": &*cfg,
+                "config": {
+                    "assist_password": cfg.assist_password,
+                    "allow_assist": cfg.allow_assist,
+                    "preset": cfg.preset,
+                    "start_fullscreen": cfg.start_fullscreen,
+                    "clipboard_sync": cfg.clipboard_sync,
+                    "lock_has_password": cfg.client_lock.has_password(),
+                    "auto_client_lock": cfg.client_lock.auto_lock(),
+                    "relay_urls": cfg.relay_urls
+                },
             })
         }
         "connect" | "connect_manual" => {
@@ -335,7 +524,7 @@ fn api_handle(
             let is_self;
             {
                 let cfg = config.lock().unwrap();
-                if !cfg.allow_assist {
+                if !cfg.allow_assist && target.eq_ignore_ascii_case(&cfg.device_id) {
                     return json!({"ok": false, "message": "远程协助开关已关闭"});
                 }
                 is_self = target.eq_ignore_ascii_case(&cfg.device_id);
@@ -345,6 +534,11 @@ fn api_handle(
             }
             let addr = if is_self {
                 Some(format!("127.0.0.1:{}", client::session::LISTEN_PORT))
+            } else if target.starts_with("P2P-") {
+                if let Err(e) = client::wan::parse_code(&target) {
+                    return json!({"ok":false, "message":e.to_string()});
+                }
+                Some(target.clone())
             } else {
                 devices.lock().unwrap().get(&target).map(|(a, _)| a.clone())
             };
@@ -368,28 +562,50 @@ fn api_handle(
         }
         "set_preset" => {
             let mut cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() { return json!({"ok":false, "locked":true, "message":"请先解锁客户端"}); }
             if let Some(p) = arg("preset") {
                 let parsed: Result<proto::QualityPreset, _> = serde_json::from_str(&p);
                 match parsed {
                     Ok(preset) => {
-                        cfg.preset = preset;
-                        if let Err(e) = save_config(&cfg) {
+                        let mut updated = cfg.clone();
+                        updated.preset = preset;
+                        if let Err(e) = save_config(&updated) {
                             return json!({"ok": false, "message": format!("保存失败: {e}")});
                         }
+                        *cfg = updated;
                     }
                     Err(e) => return json!({"ok": false, "message": format!("参数错误: {e}")}),
                 }
             }
             json!({"ok": true})
         }
+        "set_start_fullscreen" | "set_clipboard_sync" => {
+            let mut cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() { return json!({"ok":false, "locked":true, "message":"请先解锁客户端"}); }
+            let mut updated = cfg.clone();
+            let value = arg("value").as_deref() == Some("true");
+            if cmd == "set_clipboard_sync" {
+                updated.clipboard_sync = value;
+            } else {
+                updated.start_fullscreen = value;
+            }
+            if let Err(e) = save_config(&updated) {
+                return json!({"ok":false,"message":format!("保存失败: {e}")});
+            }
+            *cfg = updated;
+            json!({"ok":true})
+        }
         "set_allow_assist" => {
             let mut cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() { return json!({"ok":false, "locked":true, "message":"请先解锁客户端"}); }
             cfg.allow_assist = arg("value").map(|v| v == "true").unwrap_or(true);
+            if !cfg.allow_assist { wan.set_enabled(false); }
             let _ = save_config(&cfg);
             json!({"ok": true})
         }
         "regen_password" => {
             let mut cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() { return json!({"ok":false, "locked":true, "message":"请先解锁客户端"}); }
             cfg.assist_password = client::config::gen_password();
             let pw = cfg.assist_password.clone();
             let _ = save_config(&cfg);
@@ -403,33 +619,10 @@ fn api_handle(
             }
         }
         "file_transfer" => {
-            let s = session.lock().unwrap();
-            if !s.is_running() {
+            let Some(sender) = session.lock().unwrap().file_sender() else {
                 return json!({"ok": false, "message": "请先连接远程设备"});
-            }
-            // 弹系统文件对话框（独立线程，不阻塞应答）
-            let session2 = session.clone();
-            std::thread::spawn(move || {
-                let Some(p) = rfd::FileDialog::new()
-                    .set_title("选择要传输到远程的文件")
-                    .pick_file()
-                else {
-                    return;
-                };
-                let name = p
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let ok = session2.lock().unwrap().send_file_cmd(
-                    client::session::FileCmd::Push {
-                        local_path: p.to_string_lossy().to_string(),
-                        remote_name: name,
-                    },
-                );
-                if !ok {
-                    eprintln!("[file] 会话命令通道未就绪");
-                }
-            });
+            };
+            choose_file(sender);
             json!({"ok": true, "started": true})
         }
         "file_events" => {
@@ -453,7 +646,9 @@ fn api_handle(
                     }
                 })
                 .collect();
-            json!({"ok": true, "events": list, "session_error": session_error})
+            let cfg = config.lock().unwrap();
+            if cfg.client_lock.is_locked() { return json!({"ok":false, "locked":true, "message":"请先解锁客户端"}); }
+            json!({"ok": true, "events": list, "session_error": session_error, "wan":wan.status()})
         }
         "close" => {
             exit_flag.store(true, Ordering::Relaxed);

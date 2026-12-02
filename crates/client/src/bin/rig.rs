@@ -15,9 +15,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use capture::now_us;
 use client::session::{pipeline, Renderer, BIND_ADDR};
-use proto::InputEvent;
 use tao::dpi::LogicalSize;
-use tao::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
+use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
 use tao::window::WindowBuilder;
 
@@ -88,6 +87,7 @@ fn main() -> Result<()> {
     let mut frames_rendered = 0u64;
     let mut stats_ts = Instant::now();
 
+    let mut pointer = client::view::DesktopPointer::default();
     el.run(move |event, _target, control_flow| {
         *control_flow = ControlFlow::Wait;
         match event {
@@ -100,10 +100,11 @@ fn main() -> Result<()> {
                 if let Some(f) = &latest {
                     renderer.update_frame(f);
                 }
-                if let Err(e) = renderer.draw() {
-                    tracing::warn!("绘制失败: {e}");
+                match renderer.draw() {
+                    Ok(true) if latest.is_some() => frames_rendered += 1,
+                    Err(e) => tracing::warn!("绘制失败: {e}"),
+                    _ => {}
                 }
-                frames_rendered += 1;
 
                 if let Some(f) = latest {
                     let lat_us = now_us().saturating_sub(f.ts_100ns / 10);
@@ -121,37 +122,12 @@ fn main() -> Result<()> {
                 }
             }
             Event::WindowEvent { window_id, event, .. } if window_id == window.id() => {
+                for input in pointer.translate(&event, renderer.viewport()).into_iter().flatten() {
+                    let _ = input_tx.try_send(input);
+                }
                 match event {
                     WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
                     WindowEvent::Resized(size) => renderer.resize(size.width, size.height),
-                    WindowEvent::CursorMoved { position, .. } => {
-                        let isz = window.inner_size();
-                        let x = ((position.x / isz.width.max(1) as f64) * 65535.0) as u16;
-                        let y = ((position.y / isz.height.max(1) as f64) * 65535.0) as u16;
-                        let _ = input_tx.try_send(InputEvent::MouseMove { x, y });
-                    }
-                    WindowEvent::MouseInput { state, button, .. } => {
-                        let pressed = state == ElementState::Pressed;
-                        let btn = match button {
-                            MouseButton::Left => 0u8,
-                            MouseButton::Right => 1,
-                            _ => 2,
-                        };
-                        let ev = if pressed {
-                            InputEvent::MouseButtonDown { button: btn }
-                        } else {
-                            InputEvent::MouseButtonUp { button: btn }
-                        };
-                        let _ = input_tx.try_send(ev);
-                    }
-                    WindowEvent::MouseWheel { delta, .. } => {
-                        let y = match delta {
-                            MouseScrollDelta::LineDelta(_, y) => y * 120.0,
-                            MouseScrollDelta::PixelDelta(p) => p.y as f32,
-                            _ => 0.0,
-                        };
-                        let _ = input_tx.try_send(InputEvent::MouseWheel { delta: y });
-                    }
                     _ => {}
                 }
             }

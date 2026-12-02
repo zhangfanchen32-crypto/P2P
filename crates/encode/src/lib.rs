@@ -10,13 +10,13 @@ use std::time::{Duration, Instant};
 use anyhow::{bail, Context, Result};
 use windows::core::Interface;
 use windows::Win32::Media::MediaFoundation::{
-    ICodecAPI, IMFAsyncCallback, IMFAsyncResult, CODECAPI_AVEncCommonMeanBitRate,
+    ICodecAPI, CODECAPI_AVEncCommonMeanBitRate,
     CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncCommonRealTime,
     CODECAPI_AVLowLatencyMode, CODECAPI_AVEncVideoForceKeyFrame, MFCreateAttributes,
     MFCreateMemoryBuffer, MFCreateMediaType, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFStartup, IMFActivate, IMFAttributes, IMFMediaBuffer, IMFMediaEvent,
+    MFStartup, IMFActivate, IMFMediaBuffer,
     IMFMediaEventGenerator, IMFMediaType, IMFSample, IMFSinkWriter, IMFTransform, MFTEnumEx,
-    MF_EVENT_FLAG_NO_WAIT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
+    MF_EVENT_FLAG_NO_WAIT, MF_E_NO_EVENTS_AVAILABLE, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_PIXEL_ASPECT_RATIO,
     MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MFMediaType_Video,
     MFSTARTUP_NOSOCKET, MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
@@ -48,66 +48,12 @@ pub struct MfEncoder {
     height: u32,
     fps: u32,
     bitrate_kbps: u32,
-    /// 事件计数（Invoke 回调线程更新，encode 消费）
-    events: std::sync::Arc<std::sync::Mutex<EventCounts>>,
-    /// 回调对象（保活）
-    _cb: IMFAsyncCallback,
-    /// 编码器内部的待取编码包
-    pending: Vec<EncodedPacket>,
+    input_requests: usize,
     /// MFT 内部相对时间（从 0 递增）
     next_ts_100ns: u64,
     frame_dur_100ns: u64,
     /// 已提交帧的采集时间戳队列（FIFO 映射输出帧 → 采集 ts）
     submitted_ts: std::collections::VecDeque<u64>,
-}
-
-/// 异步 MFT 事件计数
-#[derive(Default)]
-struct EventCounts {
-    need_input: u32,
-    have_output: u32,
-}
-
-/// BeginGetEvent 回调：每次被调时把事件队列清空并累计到计数器。
-/// re-arm 由 encode()（agent 线程）完成——避免回调内自引用的复杂性。
-#[windows::core::implement(IMFAsyncCallback)]
-struct EventCallback {
-    counts: std::sync::Arc<std::sync::Mutex<EventCounts>>,
-}
-
-impl windows::Win32::Media::MediaFoundation::IMFAsyncCallback_Impl for EventCallback_Impl {
-    fn GetParameters(&self, pdwflags: *mut u32, pdwqueue: *mut u32) -> windows_core::Result<()> {
-        unsafe {
-            *pdwflags = 0;
-            *pdwqueue = 0; // 同步执行
-        }
-        Ok(())
-    }
-
-    fn Invoke(&self, pasyncresult: Option<&IMFAsyncResult>) -> windows_core::Result<()> {
-        unsafe {
-            let Some(result) = pasyncresult else {
-                return Ok(());
-            };
-            let state = result.GetState()?;
-            let gen: IMFMediaEventGenerator = state.cast()?;
-            // 清空事件队列，累计计数
-            loop {
-                let ev: IMFMediaEvent = match gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
-                    Ok(e) => e,
-                    Err(_) => break, // 无事件
-                };
-                let ty = ev.GetType()?;
-                let mut counts = self.counts.lock().unwrap();
-                if ty == METransformNeedInput.0 as u32 {
-                    counts.need_input += 1;
-                } else if ty == METransformHaveOutput.0 as u32 {
-                    counts.have_output += 1;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 static MF_INIT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
@@ -163,10 +109,6 @@ impl MfEncoder {
             let event_gen = transform.cast::<IMFMediaEventGenerator>()?;
             let codec_api = transform.cast::<ICodecAPI>()?;
 
-            // 事件计数 + BeginGetEvent 回调对象
-            let events = std::sync::Arc::new(std::sync::Mutex::new(EventCounts::default()));
-            let cb: IMFAsyncCallback = EventCallback { counts: events.clone() }.into();
-
             let mut enc = Self {
                 transform: transform.clone(),
                 event_gen: event_gen.clone(),
@@ -175,9 +117,7 @@ impl MfEncoder {
                 height,
                 fps,
                 bitrate_kbps,
-                events: events.clone(),
-                _cb: cb.clone(),
-                pending: Vec::new(),
+                input_requests: 0,
                 next_ts_100ns: 0,
                 frame_dur_100ns: 10_000_000 / fps.max(1) as u64,
                 submitted_ts: std::collections::VecDeque::new(),
@@ -216,20 +156,13 @@ impl MfEncoder {
             }
 
             enc.set_types()?;
-            let _ = enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
-            let _ = enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
+            enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0)?;
+            enc.transform.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0)?;
 
-            // 启动事件回调（BeginGetEvent 一次只投递一次 Invoke；
-            // 之后 encode() 每次消费事件后 re-arm）
-            let gen_unk: windows::core::IUnknown = event_gen.cast()?;
-            event_gen.BeginGetEvent(&cb, Some(&gen_unk))?;
-
-            // 预热：等第一个 NeedInput 事件（Invoke 会清空队列更新计数）
             let deadline = Instant::now() + Duration::from_millis(500);
             loop {
-                if enc.events.lock().unwrap().need_input > 0 {
-                    break;
-                }
+                enc.poll_events(&mut Vec::new())?;
+                if enc.input_requests > 0 { break; }
                 if Instant::now() > deadline {
                     bail!("编码器未进入流状态（500ms 内无 NeedInput 事件）");
                 }
@@ -248,55 +181,39 @@ impl MfEncoder {
         self.set_codec_u32(&CODECAPI_AVEncVideoForceKeyFrame, 1)
     }
 
-    /// 喂一帧 NV12（ts_us 为采集时间戳），消费事件计数产出编码包。
-    /// 驱动模型：Invoke 回调清空事件队列累计计数 → encode() 消费计数（喂帧/取输出）→ re-arm。
-    /// MFT 内部时间用从 0 递增的相对时间；输出包 FIFO 映射回采集时间。
-    pub fn encode(&mut self, nv12: &[u8], ts_us: u64) -> Result<Vec<EncodedPacket>> {
+    // Consume each event once on the encoder thread. Mixing BeginGetEvent and
+    // GetEvent on the same generator leaves an outstanding subscription.
+    fn poll_events(&mut self, packets: &mut Vec<EncodedPacket>) -> Result<()> {
         unsafe {
-            // 1. 读事件计数快照并归零（Invoke 并发追加，逐项扣减）
-            let (mut need, mut have) = {
-                let mut c = self.events.lock().unwrap();
-                let r = (c.need_input, c.have_output);
-                c.need_input = 0;
-                c.have_output = 0;
-                r
-            };
-
-            // 2. 消费 NeedInput：喂当前帧
-            if need > 0 {
-                let sample = self.make_input_sample(nv12, self.next_ts_100ns)?;
-                self.transform
-                    .ProcessInput(0, &sample, 0)
-                    .context("ProcessInput 失败")?;
-                self.next_ts_100ns += self.frame_dur_100ns;
-                self.submitted_ts.push_back(ts_us);
-                need -= 1;
-                self.events.lock().unwrap().need_input = need; // 余量写回
-            }
-
-            // 3. 消费 HaveOutput：逐个单次 ProcessOutput（每次事件仅一次调用）
-            while have > 0 {
-                have -= 1;
-                match self.drain_output() {
-                    Ok(pkts) => self.pending.extend(pkts),
-                    Err(e)
-                        if e.downcast_ref::<windows::core::Error>().is_some_and(|w| {
-                            w.code()
-                                == windows::Win32::Media::MediaFoundation::MF_E_TRANSFORM_NEED_MORE_INPUT
-                        }) =>
-                    {
-                        break; // 计数虚高/解码器尚无数据
-                    }
-                    Err(e) => return Err(e),
+            loop {
+                let event = match self.event_gen.GetEvent(MF_EVENT_FLAG_NO_WAIT) {
+                    Ok(event) => event,
+                    Err(e) if e.code() == MF_E_NO_EVENTS_AVAILABLE => return Ok(()),
+                    Err(e) => return Err(e.into()),
+                };
+                event.GetStatus()?.ok()?;
+                let ty = event.GetType()?;
+                if ty == METransformNeedInput.0 as u32 {
+                    self.input_requests += 1;
+                } else if ty == METransformHaveOutput.0 as u32 {
+                    packets.extend(self.drain_output()?);
                 }
             }
-            self.events.lock().unwrap().have_output = have; // 余量写回
-
-            // 4. re-arm：重新挂回调（每次 BeginGetEvent 对应一次 Invoke）
-            let gen_unk: windows::core::IUnknown = self.event_gen.cast()?;
-            self.event_gen.BeginGetEvent(&self._cb, Some(&gen_unk))?;
         }
-        Ok(std::mem::take(&mut self.pending))
+    }
+
+    pub fn encode(&mut self, nv12: &[u8], ts_us: u64) -> Result<Vec<EncodedPacket>> {
+        let mut packets = Vec::new();
+        self.poll_events(&mut packets)?;
+        if self.input_requests > 0 {
+            let sample = self.make_input_sample(nv12, self.next_ts_100ns)?;
+            unsafe { self.transform.ProcessInput(0, &sample, 0) }.context("ProcessInput 失败")?;
+            self.input_requests -= 1;
+            self.next_ts_100ns += self.frame_dur_100ns;
+            self.submitted_ts.push_back(ts_us);
+            self.poll_events(&mut packets)?;
+        }
+        Ok(packets)
     }
 
     fn make_input_sample(&self, nv12: &[u8], ts_100ns: u64) -> Result<IMFSample> {
@@ -317,43 +234,29 @@ impl MfEncoder {
         }
     }
 
-    /// 非阻塞泵事件；HaveOutput → 立即取输出存入 pending
-    fn pump(&mut self) -> Result<()> {
-        // 已由 Invoke 回调 + encode() 消费计数取代（保留空实现仅为编译过渡，调用处已移除）
-        Ok(())
-    }
-
     fn drain_output(&mut self) -> Result<Vec<EncodedPacket>> {
         unsafe {
             // 异步 MFT 铁律：每次 METransformHaveOutput 事件只调一次 ProcessOutput。
             // 没有事件时的投机调用返回 E_UNEXPECTED（而非 NEED_MORE_INPUT）——
             // 之前所有组合失败都是这个循环造成的（首次成功后循环把它炸掉并丢数据）。
-            // dwFlags 含 PROVIDES_SAMPLES(0x1) → pSample 传 None 由 MFT 自供；
-            // pEvents 必须是 MFCreateCollection 创建的集合。
-            let events = windows::Win32::Media::MediaFoundation::MFCreateCollection()?;
             let mut buffers = [windows::Win32::Media::MediaFoundation::MFT_OUTPUT_DATA_BUFFER {
                 dwStreamID: 0,
                 pSample: std::mem::ManuallyDrop::new(None),
                 dwStatus: 0,
-                pEvents: std::mem::ManuallyDrop::new(Some(events)),
+                pEvents: std::mem::ManuallyDrop::new(None),
             }];
             let mut out_status = 0u32;
-            self.transform
-                .ProcessOutput(0, &mut buffers, &mut out_status)
-                .map_err(|e| anyhow::Error::new(e).context("ProcessOutput 失败"))?;
-            let out_sample = buffers[0]
-                .pSample
-                .as_ref()
-                .context("输出样本为空（PROVIDES_SAMPLES 未回填？）")?;
+            let result = self.transform.ProcessOutput(0, &mut buffers, &mut out_status);
+            let out_sample = std::mem::ManuallyDrop::take(&mut buffers[0].pSample);
+            std::mem::ManuallyDrop::drop(&mut buffers[0].pEvents);
+            result.context("ProcessOutput 失败")?;
+            let out_sample = out_sample.context("编码器未返回输出样本")?;
             let contiguous = out_sample.ConvertToContiguousBuffer()?;
             let mut ptr = std::ptr::null_mut::<u8>();
             let mut len = 0u32;
             contiguous.Lock(&mut ptr, None, Some(&mut len))?;
             let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
             contiguous.Unlock()?;
-            // ManuallyDrop 不随数组释放：手动释放 MFT 回填的样本/事件集合防 COM 泄漏
-            std::mem::ManuallyDrop::drop(&mut buffers[0].pSample);
-            std::mem::ManuallyDrop::drop(&mut buffers[0].pEvents);
             // FIFO 映射：输出帧对应最早提交且未输出的输入帧
             let cap_ts = self.submitted_ts.pop_front().unwrap_or(0);
             Ok(vec![EncodedPacket {
@@ -529,18 +432,18 @@ impl SyncMfEncoder {
                     pEvents: std::mem::ManuallyDrop::new(None),
                 }];
                 let mut status = 0u32;
-                match self.transform.ProcessOutput(0, &mut buffers, &mut status) {
+                let result = self.transform.ProcessOutput(0, &mut buffers, &mut status);
+                let out = std::mem::ManuallyDrop::take(&mut buffers[0].pSample);
+                std::mem::ManuallyDrop::drop(&mut buffers[0].pEvents);
+                match result {
                     Ok(()) => {
-                        let out = buffers[0].pSample.as_ref().context("输出样本为空")?;
+                        let out = out.context("输出样本为空")?;
                         let contiguous = out.ConvertToContiguousBuffer()?;
                         let mut ptr = std::ptr::null_mut::<u8>();
                         let mut len = 0u32;
                         contiguous.Lock(&mut ptr, None, Some(&mut len))?;
                         let data = std::slice::from_raw_parts(ptr, len as usize).to_vec();
                         contiguous.Unlock()?;
-                        // ManuallyDrop 手动释放防 COM 泄漏（每帧一个 NV12 输出样本）
-                        std::mem::ManuallyDrop::drop(&mut buffers[0].pSample);
-                        std::mem::ManuallyDrop::drop(&mut buffers[0].pEvents);
                         if !data.is_empty() {
                             packets.push(EncodedPacket {
                                 keyframe: is_idr(&data),

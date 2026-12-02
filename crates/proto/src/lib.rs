@@ -75,7 +75,8 @@ pub enum InputEvent {
     MouseButtonDown { button: u8 }, // 0=左 1=右 2=中
     MouseButtonUp { button: u8 },
     MouseWheel { delta: f32 },
-    KeyDown { keycode: u32 }, // Windows VK code
+    // Low 16 bits: Windows VK. High 16 bits: optional Windows scan code (including E0).
+    KeyDown { keycode: u32 },
     KeyUp { keycode: u32 },
 }
 

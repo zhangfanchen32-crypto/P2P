@@ -199,8 +199,7 @@ impl DesktopCapturer {
                 })
         {
             // 全屏切换/锁屏/显示模式变化：重建 Duplication 后重试一次
-            let rebuilt =
-                unsafe { Self::duplicate(&self.device, &self.context, &self.output) }?;
+            let rebuilt = Self::duplicate(&self.device, &self.context, &self.output)?;
             *self = rebuilt;
             return self.grab_once(timeout_ms);
         }
@@ -235,7 +234,9 @@ impl DesktopCapturer {
                     "帧纹理格式={} 尺寸={}x{} RowPitch(上次map)未知 staging格式={}",
                     tdesc.Format.0, tdesc.Width, tdesc.Height, self.staging_format
                 );
-                if tdesc.Format.0 != self.staging_format {
+                if tdesc.Format.0 != self.staging_format
+                    || (tdesc.Width, tdesc.Height) != (self.width, self.height)
+                {
                     let mut new_staging: Option<ID3D11Texture2D> = None;
                     let sdesc = D3D11_TEXTURE2D_DESC {
                         Width: tdesc.Width,
@@ -313,8 +314,8 @@ impl DesktopCapturer {
                     ts_us: now_us(),
                 }))
             })();
-            self.duplication.ReleaseFrame();
-            result
+            let released = self.duplication.ReleaseFrame();
+            result.and_then(|frame| { released?; Ok(frame) })
         }
     }
 }

@@ -1,11 +1,12 @@
 //! SendInput 注入：协议 InputEvent → Windows 输入事件
 //!
-//! 鼠标用绝对坐标模式（0..65535 归一化），适配多分辨率；键盘走 VK 码。
+//! 鼠标使用归一化绝对坐标，键盘使用 Windows 扫描码并兼容旧版 VK 消息。
 
 use anyhow::{bail, Result};
 use proto::InputEvent;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    MapVirtualKeyW, SendInput, MAPVK_VSC_TO_VK_EX, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE,
+    KEYBDINPUT, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, VK_PAUSE,
     MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
     MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
     MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
@@ -20,18 +21,71 @@ fn mouse_input(mi: MOUSEINPUT) -> INPUT {
     }
 }
 
-fn key_input(vk: u32, up: bool) -> INPUT {
+/// The low word remains a VK for receivers that predate scan-code forwarding.
+pub fn wire_keycode(scan: u32) -> Option<u32> {
+    let scan = u16::try_from(scan).ok()?;
+    let vk = if scan == 0x45 {
+        VK_PAUSE.0.into()
+    } else {
+        unsafe { MapVirtualKeyW(scan.into(), MAPVK_VSC_TO_VK_EX) }
+    };
+    (vk != 0).then_some((u32::from(scan) << 16) | vk)
+}
+
+fn key_input(keycode: u32, up: bool) -> INPUT {
+    let scan = (keycode >> 16) as u16;
+    let mut vk = VIRTUAL_KEY(keycode as u16);
+    let mut flags = if up { KEYEVENTF_KEYUP } else { Default::default() };
+    if scan != 0 && vk != VK_PAUSE {
+        vk = VIRTUAL_KEY(0);
+        flags |= KEYEVENTF_SCANCODE;
+        if scan >> 8 == 0xe0 {
+            flags |= KEYEVENTF_EXTENDEDKEY;
+        }
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk as u16),
-                wScan: 0, // TODO: 查表送扫描码，游戏场景需要
-                dwFlags: if up { KEYEVENTF_KEYUP } else { Default::default() },
+                wVk: vk,
+                wScan: scan & 0xff,
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: EXTRA_INFO,
             },
         },
+    }
+}
+
+/// Releases only keys successfully pressed by this session, even on cancellation.
+#[derive(Default)]
+pub struct SessionInput {
+    held_keys: Vec<u32>,
+    held_buttons: [bool; 3],
+}
+
+impl SessionInput {
+    pub fn apply(&mut self, event: &InputEvent) -> Result<()> {
+        inject(event)?;
+        match event {
+            InputEvent::KeyDown { keycode } if !self.held_keys.contains(keycode) => self.held_keys.push(*keycode),
+            InputEvent::KeyUp { keycode } => self.held_keys.retain(|key| key != keycode),
+            InputEvent::MouseButtonDown { button } => self.held_buttons[(*button).min(2) as usize] = true,
+            InputEvent::MouseButtonUp { button } => self.held_buttons[(*button).min(2) as usize] = false,
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SessionInput {
+    fn drop(&mut self) {
+        for (button, held) in self.held_buttons.iter().enumerate() {
+            if *held { let _ = inject(&InputEvent::MouseButtonUp { button: button as u8 }); }
+        }
+        for keycode in self.held_keys.drain(..).rev() {
+            let _ = inject(&InputEvent::KeyUp { keycode });
+        }
     }
 }
 
@@ -82,5 +136,28 @@ fn mouse_down(button: u8, down: bool) -> MOUSEINPUT {
         dwFlags: flags,
         time: 0,
         dwExtraInfo: EXTRA_INFO,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_input_preserves_extended_scans_and_legacy_virtual_keys() {
+        for (scan, extended) in [(0x1d, false), (0xe01d, true), (0x1c, false), (0xe01c, true), (0xe04b, true)] {
+            let code = wire_keycode(scan).unwrap();
+            for up in [false, true] {
+                let key = unsafe { key_input(code, up).Anonymous.ki };
+                assert_eq!(key.wVk.0, 0);
+                assert_eq!(key.wScan, scan as u16 & 0xff);
+                assert!(key.dwFlags.contains(KEYEVENTF_SCANCODE));
+                assert_eq!(key.dwFlags.contains(KEYEVENTF_EXTENDEDKEY), extended);
+                assert_eq!(key.dwFlags.contains(KEYEVENTF_KEYUP), up);
+            }
+        }
+        let legacy = unsafe { key_input(0x41, false).Anonymous.ki };
+        assert_eq!(legacy.wVk.0, 0x41);
+        assert!(!legacy.dwFlags.contains(KEYEVENTF_SCANCODE));
     }
 }

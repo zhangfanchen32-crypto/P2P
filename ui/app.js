@@ -5,6 +5,7 @@ const state = {
   devices: [],
   config: null,
   passwordVisible: true,
+  locked: false,
 };
 
 let ipcSeq = 0;
@@ -40,14 +41,21 @@ window.__onFileEvent = (e) => {
   }
 };
 
-function ipcCall(cmd, payload = {}) {
+function ipcCall(cmd, payload = {}, sensitive = false) {
   // IPC 走 fetch /api（自定义协议拦截页面上 postMessage 事件链路不可靠）
   const q = new URLSearchParams();
   q.set("cmd", cmd);
-  for (const [k, v] of Object.entries(payload)) {
-    q.set(k, typeof v === "string" ? v : JSON.stringify(v));
+  if (!sensitive) {
+    for (const [k, v] of Object.entries(payload)) {
+      q.set(k, typeof v === "string" ? v : JSON.stringify(v));
+    }
   }
-  return fetch("/api?" + q.toString()).then((res) => {
+  const options = sensitive ? {
+    method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(payload),
+  } : undefined;
+  return fetch("/api?" + q.toString(), options).then((res) => {
     if (!res.ok) throw new Error("HTTP " + res.status);
     return res.json();
   });
@@ -57,6 +65,9 @@ function ipcCall(cmd, payload = {}) {
 async function pollFileEvents() {
   try {
     const res = await ipcCall("file_events");
+    if (res.locked) return showClientLock();
+    if (state.locked) return;
+    if (res.wan) renderWan(res.wan);
     for (const e of res.events || []) window.__onFileEvent(e);
     if (res.session_error) toast(`远程会话结束：${res.session_error}`, 4000);
   } catch (e) {
@@ -87,11 +98,14 @@ function toast(text, ms = 2200) {
   t._timer = setTimeout(() => t.classList.add("hidden"), ms);
 }
 
-function copyText(text, tip) {
-  navigator.clipboard?.writeText(text).then(
-    () => toast(tip || "已复制"),
-    () => ipcCall({ cmd: "copy", text }).then(() => toast(tip || "已复制"))
-  );
+async function copyText(text, tip) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    const res = await ipcCall("copy", { text });
+    if (!res.ok) return toast("复制失败，请手动选择并复制");
+  }
+  toast(tip || "已复制");
 }
 
 // ---------- 页面切换 ----------
@@ -110,6 +124,10 @@ function switchPage(page, deviceId = null) {
   });
 }
 
+document.querySelectorAll(".sidebar [data-page]").forEach((button) => {
+  button.addEventListener("click", () => switchPage(button.dataset.page));
+});
+
 // ---------- 渲染 ----------
 function renderDevices() {
   const list = $("#device-list");
@@ -121,8 +139,9 @@ function renderDevices() {
     if (currentPage === "device" && d.id === state.selectedDeviceId) item.classList.add("active");
     item.innerHTML = `
       <svg viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="13" rx="2" stroke="currentColor" stroke-width="2" fill="none"/><path d="M9 21h6M12 17v4" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
-      <span>${d.name}</span>
+      <span></span>
       <i class="dot ${d.online ? "on" : "off"}"></i>`;
+    item.querySelector("span").textContent = d.name;
     item.onclick = () => selectDevice(d.id);
     list.appendChild(item);
   }
@@ -150,9 +169,10 @@ function renderPresets() {
   const row = $("#preset-row");
   row.innerHTML = "";
   const presets = [
-    { name: "流畅", fps: 30, bitrate_kbps: 6000, desc: "1080p 30fps · 低带宽优先" },
-    { name: "高清", fps: 60, bitrate_kbps: 12000, desc: "1080p 60fps · 日常推荐" },
-    { name: "超清", fps: 60, bitrate_kbps: 20000, desc: "1080p 60fps · 高画质" },
+    { name: "流畅", fps: 30, bitrate_kbps: 6000, desc: "30 FPS · 6 Mbps" },
+    { name: "高清", fps: 60, bitrate_kbps: 12000, desc: "60 FPS · 12 Mbps" },
+    { name: "超清", fps: 60, bitrate_kbps: 20000, desc: "60 FPS · 20 Mbps" },
+    { name: "精细", fps: 60, bitrate_kbps: 40000, desc: "60 FPS · 1080p 为 40 Mbps，最高 120 Mbps" },
   ];
   for (const p of presets) {
     const card = document.createElement("div");
@@ -162,10 +182,11 @@ function renderPresets() {
     card.classList.toggle("selected", sel);
     card.innerHTML = `<h3>${p.name}</h3><p>${p.desc}</p>`;
     card.onclick = async () => {
-      await ipcCall("set_preset", { preset: { name: p.name, fps: p.fps, bitrate_kbps: p.bitrate_kbps } });
+      const saved = await ipcCall("set_preset", { preset: { name: p.name, fps: p.fps, bitrate_kbps: p.bitrate_kbps } });
+      if (!saved.ok) return toast(saved.message || "画质档位保存失败");
       state.config.preset = { name: p.name, fps: p.fps, bitrate_kbps: p.bitrate_kbps };
       renderPresets();
-      toast(`已切换到「${p.name}」档位`);
+      toast(`已保存「${p.name}」，下次连接时生效`);
     };
     row.appendChild(card);
   }
@@ -180,10 +201,126 @@ function renderAssist() {
   $("#about-id").textContent = state.selfDevice.id;
 }
 
+function showClientLock() {
+  if (state.locked) return;
+  state.locked = true;
+  state.config = null;
+  state.wan = null;
+  $(".layout").classList.add("hidden");
+  $("#btn-client-lock").hidden = true;
+  for (const id of ["#self-password", "#wan-password"]) $(id).textContent = "";
+  for (const id of ["#wan-code", "#peer-id", "#peer-password"]) $(id).value = "";
+  $("#lock-password-form").reset();
+  $("#client-lock-screen").hidden = false;
+  $("#unlock-client-password").focus();
+}
+
+function renderClientLockSettings() {
+  $("#current-lock-row").hidden = !state.config.lock_has_password;
+  $("#current-lock-password").required = state.config.lock_has_password;
+  $("#auto-client-lock").checked = state.config.auto_client_lock;
+  $("#auto-client-lock").disabled = !state.config.lock_has_password;
+}
+
 // ---------- 事件 ----------
+function renderWan(wan) {
+  const changed = JSON.stringify(wan) !== JSON.stringify(state.wan);
+  if (!changed) return;
+  state.wan = wan;
+  const labels = {off: "邀请另一网络上的电脑控制本机。", starting: "正在连接公网服务…",
+    ready: "将本次邀请发给另一台电脑。关闭邀请会断开跨网会话。", error: wan.message};
+  $("#wan-status").textContent = labels[wan.state];
+  $("#btn-wan").textContent = wan.state === "off" ? "开启邀请" : "关闭邀请";
+  $("#wan-details").hidden = wan.state !== "ready";
+  $("#wan-code").value = wan.code || "";
+  $("#wan-password").textContent = wan.password || "";
+}
+
 try {
+$("#btn-wan").onclick = async () => {
+  const res = await ipcCall("set_wan", {value: !state.wan || state.wan.state === "off"});
+  if (res.ok) renderWan(res.wan);
+  else toast(res.message);
+};
+$("#btn-copy-wan").onclick = () => {
+  if (state.wan?.state === "ready") copyText(`${state.wan.code}\n跨网验证码 ${state.wan.password}`, "已复制跨网邀请");
+};
+$("#peer-id").addEventListener("paste", (event) => {
+  const invite = event.clipboardData?.getData("text").trim()
+    .match(/^(P2P-[a-f0-9]+)\s+跨网验证码\s+([0-9A-F]{12})$/i);
+  if (!invite) return;
+  event.preventDefault();
+  $("#peer-id").value = invite[1];
+  $("#peer-password").value = invite[2];
+});
 $("#btn-min").onclick = () => ipcCall("minimize");
-$("#btn-close").onclick = () => ipcCall("close");
+$("#btn-close").onclick = async () => {
+  const res = await ipcCall("close");
+  if (res.locked) showClientLock();
+  if (!res.ok) toast(res.message);
+};
+window.addEventListener("client-locked", () => {
+  showClientLock();
+  toast("解锁后即可退出客户端");
+});
+$("#btn-client-lock").onclick = async () => {
+  if (!state.config) return;
+  if (!state.config.lock_has_password) {
+    switchPage("settings");
+    $("#new-lock-password").focus();
+    return;
+  }
+  const res = await ipcCall("lock_client");
+  if (res.locked) showClientLock();
+  else if (!res.ok) toast(res.message);
+};
+$("#lock-password-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector("button");
+  button.disabled = true;
+  try {
+    const res = await ipcCall("set_lock_password", {
+      current: $("#current-lock-password").value,
+      password: $("#new-lock-password").value,
+      confirmation: $("#confirm-lock-password").value,
+    }, true);
+    if (!res.ok) return toast(res.message);
+    form.reset();
+    if (state.config) {
+      state.config.lock_has_password = true;
+      renderClientLockSettings();
+    }
+    toast("安全密码已保存");
+  } catch {
+    toast("无法保存安全密码");
+  } finally {
+    button.disabled = false;
+  }
+};
+$("#unlock-client-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const button = form.querySelector("button");
+  const error = $("#unlock-client-error");
+  button.disabled = true;
+  error.textContent = "";
+  try {
+    const res = await ipcCall("unlock_client", {password: $("#unlock-client-password").value}, true);
+    form.reset();
+    if (!res.ok) {
+      error.textContent = res.message;
+      $("#unlock-client-password").focus();
+      return;
+    }
+    state.locked = false;
+    await init();
+  } catch {
+    error.textContent = "无法解锁客户端，请重试。";
+  } finally {
+    button.disabled = false;
+  }
+};
 $("#titlebar").addEventListener("mousedown", (e) => {
   if (e.target.closest(".tb-btn")) return;
   ipcCall("drag");
@@ -216,6 +353,42 @@ $("#btn-regen").onclick = async () => {
 $("#btn-copy-share").onclick = () =>
   copyText(`${state.selfDevice.id}\n验证码 ${state.config.assist_password}`, "已复制 ID 与验证码");
 
+function bindSetting(selector, field) {
+  $(selector).onchange = async (event) => {
+    const box = event.currentTarget;
+    box.disabled = true;
+    try {
+      const res = await ipcCall("set_" + field, {value: box.checked});
+      if (!res.ok) throw new Error(res.message);
+      state.config[field] = box.checked;
+    } catch (error) {
+      box.checked = !!state.config[field];
+      toast(error.message || "设置保存失败");
+    } finally {
+      box.disabled = false;
+    }
+  };
+}
+bindSetting("#start-fullscreen", "start_fullscreen");
+bindSetting("#clipboard-sync", "clipboard_sync");
+bindSetting("#auto-client-lock", "auto_client_lock");
+$("#relay-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector("button");
+  button.disabled = true;
+  try {
+    const res = await ipcCall("set_relay_urls", {value: $("#relay-urls").value});
+    if (res.locked) return showClientLock();
+    if (!res.ok) return toast(res.message, 3500);
+    $("#relay-urls").value = res.relay_urls.join("\n");
+    toast(res.relay_urls.length ? "已保存自建中继" : "已恢复公共中继");
+  } catch {
+    toast("保存中继设置失败");
+  } finally {
+    button.disabled = false;
+  }
+};
+
 $("#allow-assist").onchange = async (e) => {
   const value = e.target.checked;
   await ipcCall("set_allow_assist", { value });
@@ -235,14 +408,26 @@ $("#btn-connect").onclick = (event) => {
 }
 
 // ---------- 初始化 ----------
-(async function init() {
+async function init() {
   const res = await ipcCall("init");
+  if (res.locked) return showClientLock();
+  $("#client-lock-screen").hidden = true;
+  $(".layout").classList.remove("hidden");
+  $("#btn-client-lock").hidden = false;
   state.selfDevice = res.self_device;
   state.devices = res.devices;
   state.config = res.config;
+  $("#relay-urls").value = (res.config.relay_urls || []).join("\n");
+  $("#relay-form button").disabled = false;
+  $("#start-fullscreen").checked = !!res.config.start_fullscreen;
+  $("#start-fullscreen").disabled = false;
+  $("#clipboard-sync").checked = !!res.config.clipboard_sync;
+  $("#clipboard-sync").disabled = false;
   state.selectedDeviceId = res.devices[0]?.id;
   $("#device-name").textContent = res.devices[0]?.name || "本机";
   renderDevices();
   renderPresets();
   renderAssist();
-})();
+  renderClientLockSettings();
+}
+init();

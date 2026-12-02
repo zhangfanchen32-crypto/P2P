@@ -12,6 +12,7 @@ use proto::{ControlMsg, VideoFrameHead};
 use quinn::{Connection, Endpoint, RecvStream, SendStream};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 /// 生成一次性自签证书（正式版改为固定设备密钥 + 指纹固定）
 pub fn self_signed() -> Result<(rustls::pki_types::CertificateDer<'static>, rustls::pki_types::PrivateKeyDer<'static>)> {
@@ -103,7 +104,7 @@ pub async fn connect(addr: std::net::SocketAddr) -> Result<Connection> {
 // ---------- 分帧 ----------
 
 /// 写一条控制消息：u32 LE 长度 + postcard
-pub async fn send_ctrl<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<()> {
+pub async fn send_ctrl<T: Serialize>(send: &mut (impl AsyncWrite + Unpin), msg: &T) -> Result<()> {
     let body = postcard::to_allocvec(msg)?;
     let mut buf = Vec::with_capacity(4 + body.len());
     buf.extend_from_slice(&(body.len() as u32).to_le_bytes());
@@ -113,18 +114,25 @@ pub async fn send_ctrl<T: Serialize>(send: &mut SendStream, msg: &T) -> Result<(
 }
 
 /// 读一条控制消息
-pub async fn recv_ctrl<T: DeserializeOwned>(recv: &mut RecvStream) -> Result<T> {
+pub async fn recv_ctrl<T: DeserializeOwned>(recv: &mut (impl AsyncRead + Unpin)) -> Result<T> {
+    let body = read_control_body(recv).await?;
+    postcard::from_bytes(&body).context("控制消息反序列化失败")
+}
+
+/// Authentication frames may include an optional capability suffix after the original message.
+pub async fn read_control_body(recv: &mut (impl AsyncRead + Unpin)) -> Result<Vec<u8>> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let len = u32::from_le_bytes(len_buf) as usize;
+    anyhow::ensure!(len <= 4 * 1024 * 1024, "控制消息过大");
     let mut body = vec![0u8; len];
     recv.read_exact(&mut body).await?;
-    postcard::from_bytes(&body).context("控制消息反序列化失败")
+    Ok(body)
 }
 
 /// 视频帧写：u32 长度 + postcard 帧头 + 数据（长度含帧头）
 pub async fn send_video_frame(
-    send: &mut SendStream,
+    send: &mut (impl AsyncWrite + Unpin),
     head: &VideoFrameHead,
     data: &[u8],
 ) -> Result<()> {
@@ -139,10 +147,11 @@ pub async fn send_video_frame(
 }
 
 /// 视频帧读
-pub async fn recv_video_frame(recv: &mut RecvStream) -> Result<(VideoFrameHead, Vec<u8>)> {
+pub async fn recv_video_frame(recv: &mut (impl AsyncRead + Unpin)) -> Result<(VideoFrameHead, Vec<u8>)> {
     let mut len_buf = [0u8; 4];
     recv.read_exact(&mut len_buf).await?;
     let total = u32::from_le_bytes(len_buf) as usize;
+    anyhow::ensure!(total <= 64 * 1024 * 1024, "视频帧过大");
     let mut body = vec![0u8; total];
     recv.read_exact(&mut body).await?;
     // postcard 帧头长度未知，先试探反序列化：直接解析整段失败则按前缀解析
