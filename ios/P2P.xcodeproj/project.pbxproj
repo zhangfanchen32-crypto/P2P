@@ -1,0 +1,195 @@
+// !$*UTF8*$!
+{
+    archiveVersion = 1;
+    classes = {};
+    objectVersion = 56;
+    objects = {
+        A10000000000000000000101 /* P2PApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000201; };
+        A10000000000000000000102 /* WireProtocol.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000202; };
+        A10000000000000000000103 /* H264Video.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000203; };
+        A10000000000000000000104 /* RemoteSession.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000204; };
+        A10000000000000000000105 /* DesktopView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000205; };
+        A10000000000000000000106 /* IrohLib in Frameworks */ = {isa = PBXBuildFile; productRef = A10000000000000000000702; };
+        A10000000000000000000107 /* WireProtocolTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000207; };
+
+        A10000000000000000000201 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = P2PApp.swift; sourceTree = "<group>"; };
+        A10000000000000000000202 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireProtocol.swift; sourceTree = "<group>"; };
+        A10000000000000000000203 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = H264Video.swift; sourceTree = "<group>"; };
+        A10000000000000000000204 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteSession.swift; sourceTree = "<group>"; };
+        A10000000000000000000205 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesktopView.swift; sourceTree = "<group>"; };
+        A10000000000000000000206 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+        A10000000000000000000207 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WireProtocolTests.swift; sourceTree = "<group>"; };
+        A10000000000000000000208 = {isa = PBXFileReference; explicitFileType = wrapper.application; path = P2P.app; sourceTree = BUILT_PRODUCTS_DIR; };
+        A10000000000000000000209 = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; path = P2PTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
+
+        A10000000000000000000301 = {isa = PBXGroup; children = (A10000000000000000000302, A10000000000000000000303, A10000000000000000000304); sourceTree = "<group>"; };
+        A10000000000000000000302 = {
+            isa = PBXGroup;
+            children = (A10000000000000000000201, A10000000000000000000202, A10000000000000000000203,
+                        A10000000000000000000204, A10000000000000000000205, A10000000000000000000206);
+            path = P2P;
+            sourceTree = "<group>";
+        };
+        A10000000000000000000303 = {isa = PBXGroup; children = (A10000000000000000000207); path = P2PTests; sourceTree = "<group>"; };
+        A10000000000000000000304 = {isa = PBXGroup; children = (A10000000000000000000208, A10000000000000000000209); name = Products; sourceTree = "<group>"; };
+
+        A10000000000000000000401 = {
+            isa = PBXSourcesBuildPhase;
+            buildActionMask = 2147483647;
+            files = (A10000000000000000000101, A10000000000000000000102, A10000000000000000000103, A10000000000000000000104, A10000000000000000000105);
+            runOnlyForDeploymentPostprocessing = 0;
+        };
+        A10000000000000000000402 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000106); runOnlyForDeploymentPostprocessing = 0; };
+        A10000000000000000000403 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        A10000000000000000000404 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A10000000000000000000107); runOnlyForDeploymentPostprocessing = 0; };
+        A10000000000000000000405 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+        A10000000000000000000406 = {isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+
+        A10000000000000000000501 /* P2P */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A10000000000000000000802;
+            buildPhases = (A10000000000000000000401, A10000000000000000000402, A10000000000000000000403);
+            buildRules = ();
+            dependencies = ();
+            name = P2P;
+            packageProductDependencies = (A10000000000000000000702);
+            productName = P2P;
+            productReference = A10000000000000000000208;
+            productType = "com.apple.product-type.application";
+        };
+        A10000000000000000000502 /* P2PTests */ = {
+            isa = PBXNativeTarget;
+            buildConfigurationList = A10000000000000000000803;
+            buildPhases = (A10000000000000000000404, A10000000000000000000405, A10000000000000000000406);
+            buildRules = ();
+            dependencies = (A10000000000000000000602);
+            name = P2PTests;
+            productName = P2PTests;
+            productReference = A10000000000000000000209;
+            productType = "com.apple.product-type.bundle.unit-test";
+        };
+        A10000000000000000000601 = {
+            isa = PBXContainerItemProxy;
+            containerPortal = A10000000000000000000001;
+            proxyType = 1;
+            remoteGlobalIDString = A10000000000000000000501;
+            remoteInfo = P2P;
+        };
+        A10000000000000000000602 = {isa = PBXTargetDependency; target = A10000000000000000000501; targetProxy = A10000000000000000000601; };
+
+        A10000000000000000000701 = {
+            isa = XCRemoteSwiftPackageReference;
+            repositoryURL = "https://github.com/n0-computer/iroh-ffi.git";
+            requirement = {kind = exactVersion; version = 1.2.0; };
+        };
+        A10000000000000000000702 = {isa = XCSwiftPackageProductDependency; package = A10000000000000000000701; productName = IrohLib; };
+
+        A10000000000000000000801 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000901, A10000000000000000000902); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+        A10000000000000000000802 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000903, A10000000000000000000904); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+        A10000000000000000000803 = {isa = XCConfigurationList; buildConfigurations = (A10000000000000000000905, A10000000000000000000906); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+        A10000000000000000000901 = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                ENABLE_TESTABILITY = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 17.5;
+                SDKROOT = iphoneos;
+                SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+                SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+                SWIFT_VERSION = 5.0;
+            };
+        };
+        A10000000000000000000902 = {
+            isa = XCBuildConfiguration;
+            name = Release;
+            buildSettings = {
+                CLANG_ENABLE_MODULES = YES;
+                IPHONEOS_DEPLOYMENT_TARGET = 17.5;
+                SDKROOT = iphoneos;
+                SWIFT_COMPILATION_MODE = wholemodule;
+                SWIFT_VERSION = 5.0;
+            };
+        };
+        A10000000000000000000903 = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = NO;
+                INFOPLIST_FILE = P2P/Info.plist;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+                MARKETING_VERSION = 0.1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = com.zhangfanchen.p2p.ios;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+        };
+        A10000000000000000000904 = {
+            isa = XCBuildConfiguration;
+            name = Release;
+            buildSettings = {
+                CODE_SIGN_STYLE = Automatic;
+                CURRENT_PROJECT_VERSION = 1;
+                GENERATE_INFOPLIST_FILE = NO;
+                INFOPLIST_FILE = P2P/Info.plist;
+                LD_RUNPATH_SEARCH_PATHS = ("$(inherited)", "@executable_path/Frameworks");
+                MARKETING_VERSION = 0.1.0;
+                PRODUCT_BUNDLE_IDENTIFIER = com.zhangfanchen.p2p.ios;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                SUPPORTED_PLATFORMS = "iphoneos iphonesimulator";
+                TARGETED_DEVICE_FAMILY = "1,2";
+            };
+        };
+        A10000000000000000000905 = {
+            isa = XCBuildConfiguration;
+            name = Debug;
+            buildSettings = {
+                BUNDLE_LOADER = "$(TEST_HOST)";
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                PRODUCT_BUNDLE_IDENTIFIER = com.zhangfanchen.p2p.ios.tests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                TEST_HOST = "$(BUILT_PRODUCTS_DIR)/P2P.app/P2P";
+            };
+        };
+        A10000000000000000000906 = {
+            isa = XCBuildConfiguration;
+            name = Release;
+            buildSettings = {
+                BUNDLE_LOADER = "$(TEST_HOST)";
+                CODE_SIGN_STYLE = Automatic;
+                GENERATE_INFOPLIST_FILE = YES;
+                PRODUCT_BUNDLE_IDENTIFIER = com.zhangfanchen.p2p.ios.tests;
+                PRODUCT_NAME = "$(TARGET_NAME)";
+                TEST_HOST = "$(BUILT_PRODUCTS_DIR)/P2P.app/P2P";
+            };
+        };
+
+        A10000000000000000000001 /* Project object */ = {
+            isa = PBXProject;
+            attributes = {
+                LastSwiftUpdateCheck = 1600;
+                LastUpgradeCheck = 1600;
+                TargetAttributes = {
+                    A10000000000000000000501 = {CreatedOnToolsVersion = 16.0; };
+                    A10000000000000000000502 = {CreatedOnToolsVersion = 16.0; TestTargetID = A10000000000000000000501; };
+                };
+            };
+            buildConfigurationList = A10000000000000000000801;
+            compatibilityVersion = "Xcode 14.0";
+            developmentRegion = "zh-Hans";
+            hasScannedForEncodings = 0;
+            knownRegions = ("zh-Hans", en, Base);
+            mainGroup = A10000000000000000000301;
+            packageReferences = (A10000000000000000000701);
+            productRefGroup = A10000000000000000000304;
+            projectDirPath = "";
+            projectRoot = "";
+            targets = (A10000000000000000000501, A10000000000000000000502);
+        };
+    };
+    rootObject = A10000000000000000000001;
+}
